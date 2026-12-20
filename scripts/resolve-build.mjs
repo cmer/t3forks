@@ -235,7 +235,14 @@ async function main() {
 
   const customVersion = `${baseSemver.major}.${baseSemver.minor}.${patchBase + nextRev}`;
   const customTag = `v${customVersion}`;
-  const shouldBuild = forceRebuild || !alreadyBuiltRelease;
+  const hasConfiguredBranches = Array.isArray(manifest.branches) && manifest.branches.length > 0;
+  const skipReason =
+    !hasConfiguredBranches && !forceRebuild
+      ? "branches.json has no entries yet; add a branch or upstreamPr, or trigger with force_rebuild=true"
+      : alreadyBuiltRelease && !forceRebuild
+        ? `already built as ${alreadyBuiltRelease.tag_name}`
+        : null;
+  const shouldBuild = forceRebuild || (hasConfiguredBranches && !alreadyBuiltRelease);
 
   const result = {
     upstreamRepo: manifest.upstream,
@@ -247,6 +254,7 @@ async function main() {
     customTag,
     fingerprint,
     shouldBuild,
+    skipReason,
     alreadyBuiltTag: alreadyBuiltRelease?.tag_name ?? null,
     branches: resolvedBranches,
   };
@@ -260,6 +268,7 @@ async function main() {
       `custom_tag=${result.customTag}`,
       `fingerprint=${result.fingerprint}`,
       `should_build=${result.shouldBuild}`,
+      `skip_reason=${result.skipReason ?? ""}`,
       `already_built_tag=${result.alreadyBuiltTag ?? ""}`,
     ];
     fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n", "utf8");
