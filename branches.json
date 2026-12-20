@@ -1,0 +1,6 @@
+{
+  "upstream": "pingdotgg/t3code",
+  "track": "stable",
+  "buildLabel": "custom",
+  "branches": []
+}

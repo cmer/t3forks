@@ -1,0 +1,25 @@
+{
+  "upstream": "pingdotgg/t3code",
+  "track": "stable",
+  "buildLabel": "my custom build",
+  "branches": [
+    {
+      "repo": "your-username/t3code",
+      "ref": "feat/my-custom-integration",
+      "enabled": true,
+      "notes": "Custom branch from your own fork"
+    },
+    {
+      "upstreamPr": 46969,
+      "enabled": true,
+      "notes": "Pull an open upstream PR directly by number without needing a fork"
+    },
+    {
+      "repo": "your-username/t3code",
+      "ref": "my-feature-with-overlap",
+      "enabled": false,
+      "excludeCommits": ["deadbeef"],
+      "notes": "Skip duplicate commits or temporarily disable a branch while keeping it documented"
+    }
+  ]
+}

@@ -1,0 +1,251 @@
+name: Build Custom T3 Code
+
+on:
+  schedule:
+    # Check for new upstream stable releases or branch/PR updates every 6 hours.
+    - cron: "17 */6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "branches.json"
+      - "scripts/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Override upstream release tag (for example v0.1.17). Blank uses latest stable."
+        required: false
+        default: ""
+        type: string
+      force_rebuild:
+        description: "Build and publish even if this exact upstream tag and branch set was already built."
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Assemble and verify only; do not publish a GitHub Release."
+        required: false
+        default: false
+        type: boolean
+      allow_unsigned:
+        description: "Allow building and publishing without Apple Developer signing secrets."
+        required: false
+        default: false
+        type: boolean
+      build_label:
+        description: "Override custom About label (defaults to CUSTOM_BUILD_LABEL repo var or branches.json buildLabel)."
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: custom-t3code-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check:
+    name: Check for updates
+    # Do not run automated builds on the cmer/t3forks template repo itself unless manually triggered.
+    if: github.repository != 'cmer/t3forks' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      build_label: ${{ steps.resolve.outputs.build_label }}
+      custom_version: ${{ steps.resolve.outputs.custom_version }}
+      custom_tag: ${{ steps.resolve.outputs.custom_tag }}
+      fingerprint: ${{ steps.resolve.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve upstream release and branch SHAs
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILDER_REPO: ${{ github.repository }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          CUSTOM_BUILD_LABEL: ${{ inputs.build_label || vars.CUSTOM_BUILD_LABEL }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild == true || inputs.dry_run == true }}
+        run: node scripts/resolve-build.mjs
+
+  build_mac_arm64:
+    name: Build macOS arm64
+    needs: [check]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Verify Apple signing secrets before building
+        if: inputs.dry_run != true && inputs.allow_unsigned != true && vars.ALLOW_UNSIGNED != 'true'
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=()
+          for name in CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [[ -z "${!name:-}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Missing Apple signing secrets: ${missing[*]}. Add them under Settings > Secrets and variables > Actions, or set repository variable ALLOW_UNSIGNED=true for unsigned builds."
+            exit 1
+          fi
+
+      - name: Assemble upstream tag and custom branches
+        id: assemble
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/assemble.mjs \
+            --workdir "$GITHUB_WORKSPACE/work/t3code" \
+            --out-dir "$GITHUB_WORKSPACE/work/meta" \
+            --tag "${{ needs.check.outputs.upstream_tag }}" \
+            --version "${{ needs.check.outputs.custom_version }}" \
+            --label "${{ needs.check.outputs.build_label }}" \
+            --fingerprint "${{ needs.check.outputs.fingerprint }}"
+
+      - name: Report merge conflict as GitHub Issue
+        if: failure() && hashFiles('work/meta/conflict-report.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Merge conflict building against ${{ needs.check.outputs.upstream_tag }}"
+          existing="$(gh issue list --repo "${{ github.repository }}" --state open --label merge-conflict --search "$title in:title" --json number --jq '.[0].number // empty')"
+          gh label create merge-conflict --repo "${{ github.repository }}" --color D93F0B --description "Automated branch merge conflict" --force || true
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "${{ github.repository }}" --body-file work/meta/conflict-report.md
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$title" --label merge-conflict --body-file work/meta/conflict-report.md
+          fi
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: work/t3code/package.json
+          cache: true
+          run-install: false
+
+      - name: Install workspace dependencies and refresh lockfile
+        working-directory: work/t3code
+        run: |
+          vp install --no-frozen-lockfile \
+            --filter=t3... \
+            --filter=@t3tools/web... \
+            --filter=@t3tools/desktop... \
+            --filter=@t3tools/scripts...
+
+      - name: Configure public T3 Connect settings and custom version
+        working-directory: work/t3code
+        run: |
+          cp .env.example .env
+          node scripts/update-release-package-versions.ts "${{ needs.check.outputs.custom_version }}"
+
+      - name: Build JS bundle
+        working-directory: work/t3code
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: vp run build:desktop:bundle
+
+      - name: Cache Rust resource monitor
+        id: resource_monitor_cache
+        uses: actions/cache@v4
+        with:
+          path: work/t3code/native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor
+          key: resource-monitor-aarch64-apple-darwin-${{ hashFiles('work/t3code/.cargo/config.toml', 'work/t3code/native/resource-monitor/Cargo.lock', 'work/t3code/native/resource-monitor/Cargo.toml', 'work/t3code/native/resource-monitor/build.rs', 'work/t3code/native/resource-monitor/src/**') }}
+
+      - name: Setup Rust
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Build Rust resource monitor
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        working-directory: work/t3code
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Package and sign macOS desktop artifact
+        working-directory: work/t3code
+        env:
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+          T3CODE_DESKTOP_UPDATE_REPOSITORY: ${{ github.repository }}
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          MACOS_PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          args=(
+            --platform mac
+            --target dmg
+            --arch arm64
+            --build-version "${{ needs.check.outputs.custom_version }}"
+            --skip-build
+            --verbose
+          )
+
+          if [[ -n "${CSC_LINK:-}" && -n "${CSC_KEY_PASSWORD:-}" && -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf '%s' "$APPLE_API_KEY" > "$key_path"
+            export APPLE_API_KEY="$key_path"
+
+            if [[ -n "${APPLE_TEAM_ID:-}" && -n "${MACOS_PROVISIONING_PROFILE:-}" ]]; then
+              profile_path="$RUNNER_TEMP/t3code.provisionprofile"
+              printf '%s' "$MACOS_PROVISIONING_PROFILE" | base64 -D > "$profile_path"
+              export T3CODE_APPLE_TEAM_ID="$APPLE_TEAM_ID"
+              export T3CODE_MACOS_PROVISIONING_PROFILE="$profile_path"
+            fi
+
+            echo "macOS Developer ID signing and notarization enabled."
+            args+=(--signed)
+          else
+            echo "Building unsigned macOS artifact (auto-updater disabled on macOS without Developer ID signing)."
+          fi
+
+          vp run dist:desktop:artifact "${args[@]}"
+
+      - name: Collect release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-publish
+          shopt -s nullglob
+          for pattern in "work/t3code/release/*.dmg" "work/t3code/release/*.zip" "work/t3code/release/*.blockmap" "work/t3code/release/*.yml"; do
+            for file in $pattern; do
+              [[ "$(basename "$file")" == "builder-debug.yml" ]] && continue
+              cp "$file" release-publish/
+            done
+          done
+          cp work/meta/build-manifest.json release-publish/
+          ls -lh release-publish/
+
+      - name: Publish GitHub Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ needs.check.outputs.custom_tag }}" \
+            release-publish/* \
+            --repo "${{ github.repository }}" \
+            --title "T3 Code ${{ needs.check.outputs.custom_tag }} (upstream ${{ needs.check.outputs.upstream_tag }})" \
+            --notes-file work/meta/release-notes.md \
+            --latest
