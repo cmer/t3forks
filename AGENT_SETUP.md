@@ -50,7 +50,7 @@ gh repo create <user>/<builder-repo> --template cmer/t3forks --public --clone
 cd <builder-repo>
 ```
 
-If `--template` is unavailable or fails, clone `https://github.com/cmer/t3forks.git`, remove `.git`, initialize a fresh `main` branch, and push with `gh repo create <user>/<builder-repo> --public --source=. --remote=origin --push`.
+GitHub populates template repositories asynchronously. If the cloned directory starts empty, wait 3 seconds and run `git pull origin main`. If `--template` is unavailable or fails, clone `https://github.com/cmer/t3forks.git`, remove `.git`, initialize a fresh `main` branch, and push with `gh repo create <user>/<builder-repo> --public --source=. --remote=origin --push`.
 
 Populate `branches.json`:
 
@@ -123,6 +123,9 @@ chmod 700 "$SIGN_DIR"
 2. If Apple shows a Sign In screen, pause and ask the user to complete Apple ID login and 2FA in the browser panel. Do not ask for their Apple ID password in chat.
 3. Once signed in, navigate to `https://developer.apple.com/account/resources/certificates/add`.
 4. Select **Developer ID Application**, click **Continue**, upload `$SIGN_DIR/developer-id.csr`, click **Continue**, and click **Download** to save `developerID_application.cer`.
+5. Copy `developerID_application.cer` into `$SIGN_DIR` or convert it before closing the browser tab. Managed agent browsers often delete their temporary downloads directory as soon as the tab closes.
+
+Note on key rotation: Apple Developer Portal does not allow self-service revocation of Developer ID Application certificates, only Download. To rotate a CI signing key, shred the old private key and `.p12`, remove the old GitHub secrets, and issue a new Developer ID Application certificate.
 
 ### 4. Build a macOS-compatible `.p12` and verify Keychain import
 
@@ -172,10 +175,11 @@ printf '%s' "$PASS" | gh secret set CSC_KEY_PASSWORD --repo "<user>/<builder-rep
    ```bash
    printf '%s' "$KEY_ID" | gh secret set APPLE_API_KEY_ID --repo "<user>/<builder-repo>"
    ```
-5. Click **Download** on the new key row (App Store Connect only allows downloading a `.p8` key once) and pipe it directly to GitHub:
+5. Click **Download** on the new key row. App Store Connect only allows downloading a `.p8` key once. Keep the browser tab open until the upload command below finishes with exit code 0, because closing a managed browser tab immediately deletes its temporary downloads directory. Pipe the downloaded file directly to GitHub:
    ```bash
-   gh secret set APPLE_API_KEY --repo "<user>/<builder-repo>" < "$P8_PATH"
+   test -s "$P8_PATH" && gh secret set APPLE_API_KEY --repo "<user>/<builder-repo>" < "$P8_PATH"
    ```
+   Never close the browser tab in parallel with `gh secret set`.
 
 ### 6. Verify secrets and shred local keys
 

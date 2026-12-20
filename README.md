@@ -7,8 +7,10 @@ Build and auto-update your own macOS `arm64` version of [T3 Code](https://github
 Paste this into T3 Code, Claude Code, Codex, or any coding agent with `gh` CLI access:
 
 ```text
-Read https://github.com/cmer/t3forks/blob/main/AGENT_SETUP.md and set up my personal T3 Code custom build pipeline.
+Read https://raw.githubusercontent.com/cmer/t3forks/main/AGENT_SETUP.md and set up my personal T3 Code custom build pipeline.
 ```
+
+You can inspect the full agent guide in [AGENT_SETUP.md](AGENT_SETUP.md).
 
 The agent will ask which branches or upstream PRs you want, audit your fork for duplicate commits, create your companion builder repo from this template, test assembly locally against the latest upstream stable release, wire up Apple Developer signing and notarization if you have an Apple account, and kick off your first build.
 
@@ -95,8 +97,8 @@ Set `"buildLabel"` in `branches.json`, or override it with the `CUSTOM_BUILD_LAB
 Test branch assembly locally without pushing or burning CI minutes:
 
 ```bash
-node scripts/resolve-build.mjs
-node scripts/assemble.mjs --workdir /tmp/t3code-test --out-dir /tmp/t3code-meta
+GH_TOKEN="$(gh auth token)" node scripts/resolve-build.mjs
+GH_TOKEN="$(gh auth token)" node scripts/assemble.mjs --workdir /tmp/t3code-test --out-dir /tmp/t3code-meta
 ```
 
 Inspect `/tmp/t3code-meta/release-notes.md` for the assembled table or `/tmp/t3code-meta/conflict-report.md` if a branch needs rebasing.
