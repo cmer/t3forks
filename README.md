@@ -85,6 +85,22 @@ Every release is a regular non-prerelease semver tag, so `electron-updater` alwa
 
 Set `"buildLabel"` in `branches.json`, or override it with the `CUSTOM_BUILD_LABEL` repository variable under Settings > Secrets and variables > Actions > Variables. Set it to `none` to disable the label.
 
+## Handling merge conflicts with a coding agent
+
+When a real code conflict blocks assembly against a new upstream release, CI leaves your last working release intact and opens a `merge-conflict` issue containing:
+
+- The failing branch, commit SHA, conflicting file list, and diff preview
+- Machine-readable conflict metadata
+- A ready-to-run **Fix with a coding agent** prompt tailored to that branch or upstream PR
+
+You can paste that prompt into T3 Code, Claude Code, or Codex, or set up a recurring T3 Code schedule to watch for open `merge-conflict` issues automatically:
+
+```text
+Check open GitHub issues labeled merge-conflict in <your-user>/t3code-builds with `gh issue list --repo <your-user>/t3code-builds --label merge-conflict --state open --json number,title,body`. If there are none, stop. For each open issue that does not already have a recent resolution comment for the same commit, follow the "Fix with a coding agent" instructions in the issue body to rebase the branch, run the relevant tests, verify `scripts/assemble.mjs`, force-push with lease, trigger `build.yml`, and comment on the issue with the new SHA and test results.
+```
+
+Once the rebuild publishes a new release, CI automatically closes the open `merge-conflict` issue with a link to the release.
+
 ## Manual setup
 
 1. Click **Use this template** on GitHub and create a **public** repo such as `<your-user>/t3code-builds`.

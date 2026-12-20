@@ -129,8 +129,17 @@ jobs:
           title="Merge conflict building against ${{ needs.check.outputs.upstream_tag }}"
           existing="$(gh issue list --repo "${{ github.repository }}" --state open --label merge-conflict --search "$title in:title" --json number --jq '.[0].number // empty')"
           gh label create merge-conflict --repo "${{ github.repository }}" --color D93F0B --description "Automated branch merge conflict" --force || true
+          conflict_key=""
+          if [[ -f work/meta/conflict-meta.json ]]; then
+            conflict_key="$(node -e 'const d = JSON.parse(require("fs").readFileSync("work/meta/conflict-meta.json","utf8")); process.stdout.write(d.conflictKey || "");')"
+          fi
           if [[ -n "$existing" ]]; then
-            gh issue comment "$existing" --repo "${{ github.repository }}" --body-file work/meta/conflict-report.md
+            marker="t3forks-conflict-key:${conflict_key}"
+            if [[ -n "$conflict_key" ]] && gh issue view "$existing" --repo "${{ github.repository }}" --json body,comments | grep -Fq "$marker"; then
+              echo "Conflict ${conflict_key} already reported on issue #${existing}; skipping duplicate comment."
+            else
+              gh issue comment "$existing" --repo "${{ github.repository }}" --body-file work/meta/conflict-report.md
+            fi
           else
             gh issue create --repo "${{ github.repository }}" --title "$title" --label merge-conflict --body-file work/meta/conflict-report.md
           fi
@@ -249,3 +258,15 @@ jobs:
             --title "T3 Code ${{ needs.check.outputs.custom_tag }} (upstream ${{ needs.check.outputs.upstream_tag }})" \
             --notes-file work/meta/release-notes.md \
             --latest
+
+      - name: Close resolved merge-conflict issues
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open_issues="$(gh issue list --repo "${{ github.repository }}" --state open --label merge-conflict --json number --jq '.[].number')"
+          for num in $open_issues; do
+            gh issue close "$num" \
+              --repo "${{ github.repository }}" \
+              --comment "Resolved: custom build \`${{ needs.check.outputs.custom_tag }}\` against \`${{ needs.check.outputs.upstream_tag }}\` built and published at https://github.com/${{ github.repository }}/releases/tag/${{ needs.check.outputs.custom_tag }}."
+          done

@@ -168,9 +168,101 @@ function cherryPickCommit(workdir, sha, entryLabel) {
   throw error;
 }
 
+function inferBuilderRepo() {
+  if (process.env.BUILDER_REPO) return process.env.BUILDER_REPO.trim();
+  if (process.env.GITHUB_REPOSITORY) return process.env.GITHUB_REPOSITORY.trim();
+  try {
+    const remote = execFileSync("git", ["remote", "get-url", "origin"], {
+      cwd: rootDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const match = remote.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/);
+    if (match) return match[1];
+  } catch {
+    // Ignore when running outside a git checkout.
+  }
+  return "";
+}
+
 function formatEntryLabel(item) {
   if (item.isDirectPr) return `PR #${item.upstreamPr}`;
   return `${item.repo}:${item.ref}`;
+}
+
+function formatConflictReport({ upstreamRepo, upstreamTag, builderRepo, details }) {
+  const repoDisplay = builderRepo || "<your-user>/t3code-builds";
+  const conflictKey = `${upstreamTag}:${details.shortSha}`;
+  const meta = {
+    upstreamRepo,
+    upstreamTag,
+    builderRepo: builderRepo || null,
+    source: details.branch,
+    repo: details.repo,
+    ref: details.ref,
+    isDirectPr: details.isDirectPr,
+    upstreamPr: details.upstreamPr ?? null,
+    branchTip: details.branchTip ?? null,
+    commitSha: details.sha,
+    shortSha: details.shortSha,
+    subject: details.subject,
+    files: details.files,
+  };
+
+  const fileListInline = details.files.map((f) => `\`${f}\``).join(", ") || "reported conflicted files";
+
+  const agentPrompt = details.isDirectPr
+    ? [
+        `Resolve the T3Forks merge conflict for upstream PR \`${upstreamRepo}#${details.upstreamPr}\` against \`${upstreamRepo}@${upstreamTag}\`.`,
+        "",
+        `This entry tracks an upstream PR directly rather than a fork branch. In \`${repoDisplay}\`, pick one:`,
+        `1. Set \`"enabled": false\` on PR #${details.upstreamPr} in \`branches.json\`, verify \`GH_TOKEN="$(gh auth token)" node scripts/assemble.mjs --tag ${upstreamTag}\`, commit, and push so the remaining branches can ship until the PR author rebases.`,
+        `2. Or fork \`${upstreamRepo}\`, rebase \`refs/pull/${details.upstreamPr}/head\` onto \`${upstreamTag}\`, run tests for the touched files, verify \`assemble.mjs --tag ${upstreamTag}\`, and update \`branches.json\` to point to your fork branch.`,
+        `3. Comment on this issue with what you changed. The workflow will auto-close this issue once the next build publishes.`,
+      ].join("\n")
+    : [
+        `Resolve the T3Forks merge conflict for \`${details.repo}:${details.ref}\` against \`${upstreamRepo}@${upstreamTag}\`.`,
+        "",
+        `1. Clone \`https://github.com/${details.repo}.git\` into a fresh working directory and check out \`${details.ref}\`.`,
+        `2. Add \`https://github.com/${upstreamRepo}.git\` as \`upstream\`, fetch \`refs/tags/${upstreamTag}\`, and rebase \`${details.ref}\` onto \`${upstreamTag}\`.`,
+        `3. Resolve the conflict in ${fileListInline} while preserving the intended behavior of commit \`${details.shortSha}\` ("${details.subject}").`,
+        `4. Run the relevant unit tests, formatter, and typecheck for the touched packages.`,
+        `5. Clone or open \`${repoDisplay}\` and verify assembly cleanly with: \`GH_TOKEN="$(gh auth token)" node scripts/assemble.mjs --tag ${upstreamTag} --workdir /tmp/t3forks-verify --out-dir /tmp/t3forks-verify-meta\`.`,
+        `6. Push the rebased branch with \`git push --force-with-lease origin ${details.ref}\`.`,
+        `7. Trigger a rebuild with \`gh workflow run build.yml --repo ${repoDisplay}\` and comment on this issue with the new commit SHA and test results. The workflow will auto-close this issue once the build publishes.`,
+      ].join("\n");
+
+  const lines = [
+    `# Merge conflict building against \`${upstreamTag}\``,
+    "",
+    `- **Source:** \`${details.branch}\``,
+    `- **Commit:** \`${details.sha}\` (${details.subject})`,
+    "- **Conflicting files:**",
+    ...details.files.map((f) => `  - \`${f}\``),
+    "",
+    "## Fix with a coding agent",
+    "",
+    "Paste this prompt into T3 Code, Claude Code, or Codex, or let a scheduled T3 Code task pick up open `merge-conflict` issues automatically:",
+    "",
+    "```text",
+    agentPrompt,
+    "```",
+    "",
+    "## Conflict diff preview",
+    "",
+    "```diff",
+    details.diffPreview,
+    "```",
+    "",
+    `<!-- t3forks-conflict-key:${conflictKey} -->`,
+    `<!-- t3forks-conflict:${JSON.stringify(meta)} -->`,
+    "",
+  ];
+
+  return {
+    markdown: lines.join("\n"),
+    meta: { ...meta, conflictKey },
+  };
 }
 
 function formatReleaseNotes({
@@ -373,9 +465,23 @@ async function main() {
         if (/package\.json|pnpm-lock\.yaml/.test(touchedFiles)) {
           lockfileTouched = true;
         }
-        const res = cherryPickCommit(args.workdir, sha, label);
-        if (res.status === "applied") {
-          appliedCommits.push(res);
+        try {
+          const res = cherryPickCommit(args.workdir, sha, label);
+          if (res.status === "applied") {
+            appliedCommits.push(res);
+          }
+        } catch (err) {
+          if (err.conflictDetails) {
+            err.conflictDetails = {
+              ...err.conflictDetails,
+              repo: isDirectPr ? upstreamRepo : entry.repo,
+              ref: isDirectPr ? `pull/${entry.upstreamPr}/head` : entry.ref,
+              isDirectPr,
+              upstreamPr: entry.upstreamPr ?? null,
+              branchTip,
+            };
+          }
+          throw err;
         }
       }
 
@@ -390,21 +496,16 @@ async function main() {
   } catch (err) {
     if (err.conflictDetails) {
       const reportPath = path.join(args.outDir, "conflict-report.md");
-      const d = err.conflictDetails;
-      const report = [
-        `# Merge conflict building against \`${upstreamTag}\``,
-        "",
-        `- **Source:** \`${d.branch}\``,
-        `- **Commit:** \`${d.sha}\` (${d.subject})`,
-        "- **Conflicting files:**",
-        ...d.files.map((f) => `  - \`${f}\``),
-        "",
-        "```diff",
-        d.diffPreview,
-        "```",
-        "",
-      ].join("\n");
-      fs.writeFileSync(reportPath, report, "utf8");
+      const metaPath = path.join(args.outDir, "conflict-meta.json");
+      const builderRepo = inferBuilderRepo();
+      const { markdown, meta } = formatConflictReport({
+        upstreamRepo,
+        upstreamTag,
+        builderRepo,
+        details: err.conflictDetails,
+      });
+      fs.writeFileSync(reportPath, markdown, "utf8");
+      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
       console.error(`[assemble] Conflict report written to ${reportPath}`);
     }
     throw err;

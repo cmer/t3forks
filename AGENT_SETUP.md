@@ -229,4 +229,5 @@ Then automate everything else:
    - Which branches and PRs are enabled, and which are disabled pending rebase if any.
    - Whether signed auto-updates or unsigned local updates (`./scripts/update-local.sh`) are configured.
    - How to add, remove, or toggle branches in `branches.json` later, and how to change `buildLabel` or `CUSTOM_BUILD_LABEL`.
-   - Remind them that the workflow checks every 6 hours for new upstream stable releases or branch commits, skips builds in ~10 seconds when nothing changed, and opens a `merge-conflict` issue if an upstream refactor ever breaks a branch.
+   - Remind them that the workflow checks every 6 hours for new upstream stable releases or branch commits, skips builds in ~10 seconds when nothing changed, and opens a `merge-conflict` issue with a ready-to-run agent fix prompt if an upstream refactor ever breaks a branch. Once a rebased build publishes, CI automatically closes the issue.
+   - Optionally offer to create a recurring T3 Code schedule that checks `gh issue list --repo <user>/<builder-repo> --label merge-conflict --state open` and resolves fork branch conflicts automatically without storing LLM API keys or cross-repo tokens in GitHub Actions.
